@@ -8,10 +8,10 @@ fi
 
 # FTP-параметры
 FTP_URL_BASE="ftp://10.10.130.17/upload/"
-DATA_DIR="/mnt/data0/sqldata"
+DATA_DIR="/home/sqldata/data"
 
 # Список доступных версий PostgreSQL
-declare -a POSTGRESQL_VERSIONS=("postgresql-15.10-2.1C_x86_64_rpm.tar.bz2" "postgresql-16.6-3.1C_x86_64_rpm.tar.bz2" "postgresql-17.2-4.1C_x86_64_rpm.tar.bz2")
+declare -a POSTGRESQL_VERSIONS=("postgresql-15.13-1.1C_x86_64_rpm.tar.bz2" "postgresql-16.6-3.1C_x86_64_rpm.tar.bz2" "postgresql-17.2-4.1C_x86_64_rpm.tar.bz2")
 
 # Проверка каталога с данными
 if [ -d "$DATA_DIR" ]; then
@@ -163,19 +163,6 @@ cat > "/etc/systemd/system/postgresql-${major_version}.service.d/override.conf" 
 Environment=PGDATA=$DATA_DIR
 EOL
 
-systemctl daemon-reload
-systemctl enable "postgresql-${major_version}"
-systemctl start "postgresql-${major_version}"
-
-# Пароль для postgres
-echo "Хотите установить пароль для пользователя postgres? (y/n)"
-read -r set_pass
-if [[ "$set_pass" == "y" ]]; then
-    echo "Введите пароль:"
-    read -s new_pass
-    su - postgres -c "psql -c \"ALTER USER postgres PASSWORD '$new_pass';\""
-fi
-
 # Настройка лимитов ядра
 echo "Хотите настроить параметры ядра и лимиты? (y/n)"
 read -r set_limits
@@ -193,6 +180,7 @@ kernel.shmmax = $((MEM_TOTAL * 1024))
 kernel.shmall = $((MEM_TOTAL * 1024 / 4096))
 kernel.sem = 250 32000 100 128
 vm.swappiness=1
+fs.file-max = 5242880
 vm.dirty_bytes = 134217728
 vm.dirty_background_bytes = 1073741824
 EOL
