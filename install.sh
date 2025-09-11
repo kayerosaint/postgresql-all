@@ -11,7 +11,7 @@ FTP_URL_BASE="ftp://10.10.130.17/upload/"
 DATA_DIR="/home/sqldata/data"
 
 # Список доступных версий PostgreSQL
-declare -a POSTGRESQL_VERSIONS=("postgresql-15.13-1.1C_x86_64_rpm.tar.bz2" "postgresql-16.6-3.1C_x86_64_rpm.tar.bz2" "postgresql-17.2-4.1C_x86_64_rpm.tar.bz2")
+declare -a POSTGRESQL_VERSIONS=("postgresql-15.10-2.1C_x86_64_rpm.tar.bz2" "postgresql-16.6-3.1C_x86_64_rpm.tar.bz2" "postgresql-17.2-4.1C_x86_64_rpm.tar.bz2")
 
 # Проверка каталога с данными
 if [ -d "$DATA_DIR" ]; then
@@ -101,7 +101,7 @@ add_or_replace_conf() {
 
 # Настройка конфигурации
 add_or_replace_conf "$PG_CONF" "synchronous_commit" "off"
-add_or_replace_conf "$PG_CONF" "full_page_writes" "off"
+add_or_replace_conf "$PG_CONF" "full_page_writes" "on"
 add_or_replace_conf "$PG_CONF" "maintenance_work_mem" "512MB"
 add_or_replace_conf "$PG_CONF" "max_connections" "2000"
 add_or_replace_conf "$PG_CONF" "row_security" "off"
@@ -111,21 +111,20 @@ add_or_replace_conf "$PG_CONF" "fsync" "on"
 add_or_replace_conf "$PG_CONF" "checkpoint_completion_target" "0.9"
 add_or_replace_conf "$PG_CONF" "min_wal_size" "512MB"
 add_or_replace_conf "$PG_CONF" "max_wal_size" "1GB"
-add_or_replace_conf "$PG_CONF" "commit_delay" "1000"
-add_or_replace_conf "$PG_CONF" "commit_siblings" "5"
-add_or_replace_conf "$PG_CONF" "bgwriter_delay" "20ms"
-add_or_replace_conf "$PG_CONF" "bgwriter_lru_multiplier" "4.0"
-add_or_replace_conf "$PG_CONF" "bgwriter_lru_maxpages" "400"
+add_or_replace_conf "$PG_CONF" "bgwriter_delay" "10ms"
+add_or_replace_conf "$PG_CONF" "bgwriter_lru_multiplier" "8.0"
+add_or_replace_conf "$PG_CONF" "bgwriter_lru_maxpages" "1000"
 add_or_replace_conf "$PG_CONF" "autovacuum" "on"
-add_or_replace_conf "$PG_CONF" "autovacuum_max_workers" "4"
+add_or_replace_conf "$PG_CONF" "autovacuum_max_workers" "16"
 add_or_replace_conf "$PG_CONF" "autovacuum_naptime" "20s"
 add_or_replace_conf "$PG_CONF" "max_files_per_process" "8000"
-add_or_replace_conf "$PG_CONF" "random_page_cost" "1.7"
+add_or_replace_conf "$PG_CONF" "random_page_cost" "0.5"
+add_or_replace_conf "$PG_CONF" "seq_page_cost" "0.5"
 add_or_replace_conf "$PG_CONF" "from_collapse_limit" "20"
 add_or_replace_conf "$PG_CONF" "join_collapse_limit" "20"
 add_or_replace_conf "$PG_CONF" "geqo" "on"
 add_or_replace_conf "$PG_CONF" "geqo_threshold" "12"
-add_or_replace_conf "$PG_CONF" "effective_io_concurrency" "2"
+add_or_replace_conf "$PG_CONF" "effective_io_concurrency" "300"
 add_or_replace_conf "$PG_CONF" "standard_conforming_strings" "off"
 add_or_replace_conf "$PG_CONF" "escape_string_warning" "off"
 add_or_replace_conf "$PG_CONF" "max_locks_per_transaction" "1000"
@@ -164,35 +163,65 @@ Environment=PGDATA=$DATA_DIR
 EOL
 
 # Настройка лимитов ядра
-echo "Хотите настроить параметры ядра и лимиты? (y/n)"
-read -r set_limits
-if [[ "$set_limits" == "y" ]]; then
-    sed -i '/kernel.shmmax/d' /etc/sysctl.conf
-    sed -i '/kernel.shmall/d' /etc/sysctl.conf
-    sed -i '/kernel.sem/d' /etc/sysctl.conf
-    sed -i '/fs.file-max/d' /etc/sysctl.conf
-    sed -i '/vm.swappiness/d' /etc/sysctl.conf
-    sed -i '/vm.dirty_bytes/d' /etc/sysctl.conf
-    sed -i '/vm.dirty_background_bytes/d' /etc/sysctl.conf
+echo "Настраиваю параметры ядра и лимиты"
 
-    cat >> /etc/sysctl.conf <<EOL
-kernel.shmmax = $((MEM_TOTAL * 1024))
-kernel.shmall = $((MEM_TOTAL * 1024 / 4096))
+CONF_FILE="/etc/sysctl.d/99-postgresql.conf"
+
+# --- Расчёт параметров ---
+TOTAL_RAM=$(grep MemTotal /proc/meminfo | awk '{print $2}')   # kB
+TOTAL_RAM_BYTES=$((TOTAL_RAM * 1024))
+
+# kernel.shmmax = ~90% от RAM
+SHMMAX=$((TOTAL_RAM_BYTES * 9 / 10))
+# kernel.shmall = SHMMAX / размер страницы
+PAGESIZE=$(getconf PAGE_SIZE)
+SHMALL=$((SHMMAX / PAGESIZE))
+
+# vm.dirty_background_bytes = ~1.5% RAM (ограничим минимум 256M, максимум 2G)
+DIRTY_BACKGROUND_BYTES=$((TOTAL_RAM_BYTES / 66))  # ~1.5%
+if (( DIRTY_BACKGROUND_BYTES < 268435456 )); then DIRTY_BACKGROUND_BYTES=268435456; fi
+if (( DIRTY_BACKGROUND_BYTES > 2147483648 )); then DIRTY_BACKGROUND_BYTES=2147483648; fi
+
+# vm.dirty_bytes = ~10% RAM (ограничим максимум 8G)
+DIRTY_BYTES=$((TOTAL_RAM_BYTES / 10))
+if (( DIRTY_BYTES > 8589934592 )); then DIRTY_BYTES=8589934592; fi
+
+# vm.min_free_kbytes = ~1% RAM (в kB)
+MIN_FREE_KBYTES=$((TOTAL_RAM / 100))
+if (( MIN_FREE_KBYTES > 4194304 )); then MIN_FREE_KBYTES=4194304; fi  # max 4G
+
+echo ">>> Генерирую $CONF_FILE ..."
+
+cat > "$CONF_FILE" <<EOF
+# PostgreSQL tuning parameters (auto-generated)
+
+kernel.shmmax = $SHMMAX
+kernel.shmall = $SHMALL
 kernel.sem = 250 32000 100 128
-vm.swappiness=1
-fs.file-max = 5242880
-vm.dirty_bytes = 134217728
-vm.dirty_background_bytes = 1073741824
-EOL
-    sysctl -p
 
-    sed -i '/postgres   soft   nofile/d' /etc/security/limits.conf
-    sed -i '/postgres   hard   nofile/d' /etc/security/limits.conf
-    cat >> /etc/security/limits.conf <<EOL
-postgres   soft   nofile   100000
-postgres   hard   nofile   100000
-EOL
-fi
+vm.swappiness = 1
+fs.file-max = 5242880
+
+vm.dirty_background_bytes = $DIRTY_BACKGROUND_BYTES
+vm.dirty_bytes = $DIRTY_BYTES
+
+vm.overcommit_memory = 2
+vm.overcommit_ratio = 100
+vm.min_free_kbytes = $MIN_FREE_KBYTES
+
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = 5000
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.ip_local_port_range = 1024 65535
+net.ipv4.tcp_fin_timeout = 30
+net.ipv4.tcp_tw_reuse = 1
+EOF
+
+echo ">>> Применяю параметры ..."
+sysctl --system
+
+echo ">>> Проверка применённых значений:"
+sysctl kernel.shmmax kernel.shmall vm.dirty_bytes vm.dirty_background_bytes vm.overcommit_memory vm.overcommit_ratio vm.min_free_kbytes
 
 echo "Установка и настройка PostgreSQL завершена!"
 
